@@ -5,6 +5,7 @@ import {
   type IssueTrackerConnectionList,
   type RepositoryIdentity,
 } from "@t3tools/contracts";
+import { KANEO_KIND, parseKaneoIssueUrl } from "@t3tools/issue-tracker-kaneo/shared/issueUrl";
 import {
   LINEAR_HOST,
   LINEAR_KIND,
@@ -63,8 +64,12 @@ function parseIssueLink(
 
 function parseStandaloneIssueLink(url: string) {
   try {
-    const link = parseLinearIssueUrl(new URL(url));
-    return link === null ? null : { tracker: LINEAR_KIND, link };
+    const parsed = new URL(url);
+    const linear = parseLinearIssueUrl(parsed);
+    if (linear !== null) return { tracker: LINEAR_KIND, link: linear };
+    const kaneo = parseKaneoIssueUrl(parsed);
+    if (kaneo !== null) return { tracker: KANEO_KIND, link: kaneo };
+    return null;
   } catch {
     return null;
   }
@@ -79,10 +84,12 @@ const LINEAR_LINK_HINT_PATTERN = new RegExp(
   `${LINEAR_HOST.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?::\\d*)?/`,
   "i",
 );
+const KANEO_LINK_HINT_PATTERN =
+  /\/task\/[A-Za-z0-9][A-Za-z0-9_-]*-[1-9]\d*|\/dashboard\/workspace\/[^/\s]+\/project\/[^/\s]+\/task\/[^/\s]+/i;
 
 /** A cheap pre-check, so text without such a link never asks for the bindings. */
 export function mayContainStandaloneIssueLink(text: string): boolean {
-  return LINEAR_LINK_HINT_PATTERN.test(text);
+  return LINEAR_LINK_HINT_PATTERN.test(text) || KANEO_LINK_HINT_PATTERN.test(text);
 }
 
 /**
