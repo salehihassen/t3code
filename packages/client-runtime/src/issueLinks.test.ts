@@ -4,6 +4,7 @@ import {
   IssueTrackerKind,
   ProjectId,
   SourceControlProviderKind,
+  type IssueTrackerConnectionList,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -173,8 +174,62 @@ describe("mayContainStandaloneIssueLink", () => {
     ["[issue](https://linear.app/acme/issue/WEB-17)", true],
     ["[issue](https://LINEAR.APP/acme/issue/WEB-17)", true],
     ["[issue](https://linear.app:443/acme/issue/WEB-17)", true],
+    ["[issue](https://kaneo.example.com/team/task/WORK-243)", true],
+    ["[issue](https://kaneo.example.com/dashboard/workspace/ws1/project/p1/task/t1)", true],
     ["[issue](https://github.com/acme/web/issues/7)", false],
   ])("classifies %s as %s", (text, expected) => {
     expect(mayContainStandaloneIssueLink(text)).toBe(expected);
+  });
+});
+
+describe("Kaneo standalone issue links", () => {
+  const kaneoProjects = [project("p1", "acme/api")];
+  const kaneoTrackers: IssueTrackerConnectionList = {
+    trackers: [
+      {
+        tracker: IssueTrackerKind.make("kaneo"),
+        displayName: "Kaneo",
+        host: "kaneo",
+        scopeNoun: "project",
+        credential: { label: "API key", helpUrl: null },
+        connected: true,
+        account: "Saleh",
+        detail: null,
+        workspace: "kaneo.example.com",
+        scopes: [{ key: "team/WORK", name: "Work" }],
+      },
+    ],
+    bindings: {
+      [ProjectId.make("p1")]: {
+        tracker: IssueTrackerKind.make("kaneo"),
+        scope: "team/WORK",
+      },
+    },
+  };
+
+  it("resolves a Kaneo task URL on the connected instance and ignores foreign hosts", () => {
+    expect(
+      resolveIssueLinkTarget({
+        url: "https://kaneo.example.com/team/task/WORK-243",
+        projects: kaneoProjects,
+        trackers: kaneoTrackers,
+      }),
+    ).toEqual({
+      project: kaneoProjects[0],
+      ref: {
+        projectId: ProjectId.make("p1"),
+        tracker: IssueTrackerKind.make("kaneo"),
+        host: "kaneo",
+        scope: "team/WORK",
+        key: "WORK-243",
+      },
+    });
+    expect(
+      resolveIssueLinkTarget({
+        url: "https://other-kaneo.example.com/team/task/WORK-243",
+        projects: kaneoProjects,
+        trackers: kaneoTrackers,
+      }),
+    ).toBeNull();
   });
 });
