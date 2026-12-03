@@ -85,7 +85,7 @@ const LINEAR_LINK_HINT_PATTERN = new RegExp(
   "i",
 );
 const KANEO_LINK_HINT_PATTERN =
-  /\/task\/[A-Za-z][A-Za-z0-9_-]*-[1-9]\d*|\/dashboard\/workspace\/[^/\s]+\/project\/[^/\s]+\/task\/[^/\s]+/i;
+  /\/task\/[A-Za-z0-9][A-Za-z0-9_-]*-[1-9]\d*|\/dashboard\/workspace\/[^/\s]+\/project\/[^/\s]+\/task\/[^/\s]+/i;
 
 /** A cheap pre-check, so text without such a link never asks for the bindings. */
 export function mayContainStandaloneIssueLink(text: string): boolean {

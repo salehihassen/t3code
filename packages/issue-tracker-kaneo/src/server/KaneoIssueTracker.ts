@@ -4,6 +4,7 @@
  * ticket identifier (`WORK-123`). A status is closed when its column has `isFinal: true` or the
  * task is archived.
  */
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -22,6 +23,7 @@ import type {
   StandaloneIssueTrackerApi,
   TrackerIssueSummary,
 } from "@t3tools/source-control-core/server/IssueTracker";
+import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
 
 import { KANEO_HOST, parseKaneoIssueUrl } from "../shared/issueUrl.ts";
 import * as KaneoApi from "./KaneoApi.ts";
@@ -61,8 +63,10 @@ const VIEWER_PERMISSIONS: IssueViewerPermissions = {
 
 const COMMENTS_PAGE = 50;
 const BOARD_PAGE_LIMIT = 100;
+const SEARCH_LIMIT = 50;
 const MAX_LIST_SCAN_PAGES = 5;
-const TICKET_KEY_PATTERN = /^([A-Za-z][A-Za-z0-9_-]*)-([1-9]\d*)$/u;
+const PROJECT_CATALOG_TTL_MS = 60_000;
+const TICKET_KEY_PATTERN = /^([A-Za-z0-9][A-Za-z0-9_-]*)-([1-9]\d*)$/u;
 
 interface ResolvedProject {
   readonly workspace: KaneoApi.KaneoWorkspace;
@@ -277,20 +281,6 @@ function toEvents(
         push("unassigned", previous);
         break;
       }
-      case "label_assigned": {
-        const name =
-          readEventField(activity.eventData, "labelName") ??
-          readEventField(activity.eventData, "name");
-        if (name !== null) push("labeled", name);
-        break;
-      }
-      case "label_unassigned": {
-        const name =
-          readEventField(activity.eventData, "labelName") ??
-          readEventField(activity.eventData, "name");
-        if (name !== null) push("unlabeled", name);
-        break;
-      }
     }
   }
 
@@ -362,9 +352,18 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
         "Kaneo has no task by that key, or this account cannot see it.",
       );
 
-    const listAllProjects = (
+    interface ProjectCatalog {
+      readonly workspaces: ReadonlyArray<KaneoApi.KaneoWorkspace>;
+      readonly projects: ReadonlyArray<ResolvedProject>;
+    }
+    const projectCatalogCache = new Map<
+      string,
+      { readonly expiresAt: number; readonly value: ProjectCatalog }
+    >();
+
+    const fetchAllProjects = (
       credential?: Parameters<KaneoApi.KaneoApi["Service"]["workspaces"]>[0],
-    ) =>
+    ): Effect.Effect<ProjectCatalog, IssueTrackerError> =>
       kaneo
         .workspaces(credential)
         .pipe(
@@ -384,16 +383,34 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
           ),
         );
 
-    /**
-     * Resolves a scope written as `<workspaceSlug>/<projectSlug>`, `<workspaceId>/<projectId>`,
-     * an unambiguous `<projectSlug>`, or a Kaneo project id.
-     */
-    const resolveProject = Effect.fn("KaneoIssueTracker.resolveProject")(function* (
+    const listAllProjects = Effect.fn("KaneoIssueTracker.listAllProjects")(function* (
+      refresh = false,
+    ): Effect.fn.Return<ProjectCatalog & { readonly fromCache: boolean }, IssueTrackerError> {
+      const [origin, accountId, now] = yield* Effect.all([
+        kaneo.origin,
+        IssueTrackerHost.IssueTrackerAccount,
+        Clock.currentTimeMillis,
+      ]);
+      const cacheKey = `${origin}\u0000${accountId ?? ""}`;
+      if (!refresh) {
+        const cached = projectCatalogCache.get(cacheKey);
+        if (cached !== undefined && cached.expiresAt > now) {
+          return { ...cached.value, fromCache: true };
+        }
+      }
+      const fresh = yield* fetchAllProjects();
+      projectCatalogCache.set(cacheKey, {
+        expiresAt: now + PROJECT_CATALOG_TTL_MS,
+        value: fresh,
+      });
+      return { ...fresh, fromCache: false };
+    });
+
+    const matchProject = (
       operation: string,
-      scope: string,
-    ): Effect.fn.Return<ResolvedProject, IssueTrackerError> {
-      const trimmed = scope.trim();
-      const { projects } = yield* listAllProjects();
+      projects: ReadonlyArray<ResolvedProject>,
+      trimmed: string,
+    ): Effect.Effect<ResolvedProject, IssueTrackerError> => {
       const slash = trimmed.indexOf("/");
       if (slash !== -1) {
         const workspacePart = trimmed.slice(0, slash).trim();
@@ -403,30 +420,55 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
             (sameText(workspace.slug, workspacePart) || workspace.id === workspacePart) &&
             (sameText(project.slug, projectPart) || project.id === projectPart),
         );
-        if (exact !== undefined) return exact;
-        return yield* KaneoApi.fail(
-          operation,
-          "not-found",
-          `No Kaneo project matches "${trimmed}".`,
-        );
+        return exact !== undefined
+          ? Effect.succeed(exact)
+          : Effect.fail(
+              KaneoApi.fail(operation, "not-found", `No Kaneo project matches "${trimmed}".`),
+            );
       }
 
       const byId = projects.find(({ project }) => project.id === trimmed);
-      if (byId !== undefined) return byId;
+      if (byId !== undefined) return Effect.succeed(byId);
 
       const bySlug = projects.filter(({ project }) => sameText(project.slug, trimmed));
-      if (bySlug.length === 1) return bySlug[0]!;
+      if (bySlug.length === 1) return Effect.succeed(bySlug[0]!);
       if (bySlug.length > 1) {
         const names = bySlug
           .map(({ workspace, project }) => `${workspace.slug}/${project.slug}`)
           .join(", ");
-        return yield* KaneoApi.fail(
-          operation,
-          "failed",
-          `Multiple Kaneo projects use "${trimmed}". Use one of: ${names}.`,
+        return Effect.fail(
+          KaneoApi.fail(
+            operation,
+            "failed",
+            `Multiple Kaneo projects use "${trimmed}". Use one of: ${names}.`,
+          ),
         );
       }
-      return yield* KaneoApi.fail(operation, "not-found", `No Kaneo project matches "${trimmed}".`);
+      return Effect.fail(
+        KaneoApi.fail(operation, "not-found", `No Kaneo project matches "${trimmed}".`),
+      );
+    };
+
+    /**
+     * Resolves a scope written as `<workspaceSlug>/<projectSlug>`, `<workspaceId>/<projectId>`,
+     * an unambiguous `<projectSlug>`, or a Kaneo project id.
+     */
+    const resolveProject = Effect.fn("KaneoIssueTracker.resolveProject")(function* (
+      operation: string,
+      scope: string,
+      refresh = false,
+    ): Effect.fn.Return<ResolvedProject, IssueTrackerError> {
+      const trimmed = scope.trim();
+      const first = yield* listAllProjects(refresh);
+      return yield* matchProject(operation, first.projects, trimmed).pipe(
+        Effect.catchIf(
+          (error) => first.fromCache && error.reason === "not-found",
+          () =>
+            listAllProjects(true).pipe(
+              Effect.flatMap((fresh) => matchProject(operation, fresh.projects, trimmed)),
+            ),
+        ),
+      );
     });
 
     const findTask = Effect.fn("KaneoIssueTracker.findTask")(function* (
@@ -605,7 +647,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
       parseIssueUrl: parseKaneoIssueUrl,
 
       probeCredential: (credential) =>
-        Effect.all([kaneo.me(credential), listAllProjects(credential)], { concurrency: 2 }).pipe(
+        Effect.all([kaneo.me(credential), fetchAllProjects(credential)], { concurrency: 2 }).pipe(
           Effect.map(([me, { workspaces, projects }]) => {
             const origin = KaneoApi.siteOrigin(credential.fields["site"] ?? "");
             const multiWorkspace = workspaces.length > 1;
@@ -630,7 +672,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
       getViewer: () => kaneo.me().pipe(Effect.map((me) => toActor(me).login)),
 
       listIssues: Effect.fn("KaneoIssueTracker.listIssues")(function* (input) {
-        const resolved = yield* resolveProject("listIssues", input.scope);
+        const resolved = yield* resolveProject("listIssues", input.scope, input.refresh === true);
         const [origin, columns, members] = yield* Effect.all(
           [kaneo.origin, kaneo.columns(resolved.project.id), kaneo.members(resolved.workspace.id)],
           { concurrency: 3 },
@@ -696,7 +738,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, KaneoApi.Kane
                 workspaceId: resolved.workspace.id,
                 projectId: resolved.project.id,
                 query: trimmedQuery,
-                limit: Math.min(BOARD_PAGE_LIMIT, Math.max(input.limit, 50)),
+                limit: SEARCH_LIMIT,
               }),
               kaneo.workspaceLabels(resolved.workspace.id),
             ],

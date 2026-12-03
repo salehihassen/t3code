@@ -237,6 +237,12 @@ describe("siteOrigin & parseKaneoIssueUrl", () => {
       scope: "ws_1/proj_1",
       key: "task_9",
     });
+    expect(parseKaneoIssueUrl(new URL("https://kaneo.example.com/team/task/2024-7"))).toEqual({
+      host: "kaneo",
+      workspace: "kaneo.example.com",
+      scope: "team/2024",
+      key: "2024-7",
+    });
     expect(parseKaneoIssueUrl(new URL("https://kaneo.example.com/api/task/WORK-42"))).toBeNull();
     expect(parseKaneoIssueUrl(new URL("http://kaneo.example.com/team/task/WORK-42"))).toBeNull();
   });
@@ -412,7 +418,7 @@ describe("KaneoIssueTracker", () => {
 
   it.effect("searches tasks and includes exact ticket-id matches with workspace labels", () =>
     Effect.gen(function* () {
-      const { tracker } = fakeKaneo({
+      const { tracker, requests } = fakeKaneo({
         ...baseDiscovery,
         "GET /api/task/by-ticket-id/WORK-243": () => ({
           id: "task_1",
@@ -432,11 +438,36 @@ describe("KaneoIssueTracker", () => {
         state: "open",
         query: "WORK-243",
         labels: ["area:ai-tools"],
-        limit: 10,
+        limit: 100,
         sort: "updated",
       });
       expect(page.items.map((item) => item.key)).toEqual(["WORK-243"]);
       expect(page.items[0]?.labels.map((label) => label.name)).toEqual(["area:ai-tools"]);
+      expect(requests.find((req) => req.path === "/api/search")?.query.get("limit")).toBe("50");
+    }),
+  );
+
+  it.effect("caches the workspace/project catalog across reads and reloads on refresh", () =>
+    Effect.gen(function* () {
+      const { tracker, requests } = fakeKaneo({
+        ...baseDiscovery,
+        "GET /api/search": () => ({ results: [] }),
+      });
+      const api = yield* tracker;
+      yield* api.listCandidates(target);
+      yield* api.listCandidates(target);
+      expect(requests.filter((req) => req.path === "/api/workspace")).toHaveLength(1);
+
+      yield* api.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        query: "test",
+        limit: 10,
+        sort: "updated",
+        refresh: true,
+      });
+      expect(requests.filter((req) => req.path === "/api/workspace")).toHaveLength(2);
     }),
   );
 

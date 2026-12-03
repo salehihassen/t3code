@@ -5,7 +5,7 @@ export const KANEO_HOST = "kaneo";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const RESERVED_ROOT_SEGMENTS = new Set(["api", "dashboard"]);
-const TICKET_KEY_PATTERN = /^([A-Za-z][A-Za-z0-9_-]*)-([1-9][0-9]*)$/;
+const TICKET_KEY_PATTERN = /^([A-Za-z0-9][A-Za-z0-9_-]*)-([1-9][0-9]*)$/;
 
 export function isAllowedKaneoUrl(url: URL): boolean {
   const hostname = url.hostname.toLowerCase();
